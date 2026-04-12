@@ -1,0 +1,23 @@
+{
+  "name": "asa-final-project",
+  "version": "0.1.0",
+  "description": "Two-agent Deliveroo.js project with BDI, LLM mission handling, coordination, and PDDL planning.",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "start:bdi": "node scripts/run-bdi.js",
+    "start:llm": "node scripts/run-llm.js",
+    "start:team": "node scripts/run-team.js",
+    "start:planner-http": "node scripts/run-http-planner.js",
+    "planner:demo": "node scripts/run-local-planner.js",
+    "test": "node --test \"src/tests/*.test.js\"",
+    "check": "find src scripts -name '*.js' -print -exec node --check {} \\;"
+  },
+  "dependencies": {
+    "@unitn-asa/deliveroo-js-sdk": "^1.3.10",
+    "dotenv": "^16.6.1",
+    "openai": "^6.45.0",
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {}
+}
