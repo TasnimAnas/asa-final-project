@@ -88,3 +88,93 @@ export const bfsPathWithDynamicFallback = ({ graph, start, goal, forbidden = new
 
 /**
  * Return the length of a dynamically planned path.
+ *
+ * Inputs: pathfinding argument object.
+ * Output: number of steps or `Infinity`.
+ */
+export const pathDistance = (args) => {
+  const path = bfsPathWithDynamicFallback(args);
+  return path ? path.length : Infinity;
+};
+
+// Single- or multi-source BFS that returns the graph distance from the source(s)
+// to every reachable tile in ONE traversal. Use this instead of calling
+// pathDistance once per tile (which re-runs a full BFS each time and stalls the
+// agent during exploration on larger maps). `start` seeds a single source;
+// `starts` seeds several (e.g. every delivery tile, to get distance-to-nearest-
+// delivery for every tile). Crates and forbidden tiles are routed around; with
+// `allowPush` the search may also step onto a crate tile when the tile beyond it
+// is a free crate channel, mirroring bfsPath's push semantics so tiles gated
+// behind a crate stay reachable (the movement planner will then push through).
+/**
+ * Compute shortest distances from one or many sources in one BFS traversal.
+ *
+ * Inputs: graph, `start` or `starts`, forbidden/crate sets, optional push data.
+ * Output: `Map<tileKey, distance>`.
+ */
+export const bfsDistances = ({
+  graph,
+  start,
+  starts,
+  forbidden = new Set(),
+  crates = new Set(),
+  pushTargets = null,
+  allowPush = false,
+}) => {
+  const distances = new Map();
+  const queue = [];
+  const seed = (origin) => {
+    const key = typeof origin === "string" ? origin : tileKey(origin);
+    if (graph?.has(key) && !forbidden.has(key) && !distances.has(key)) {
+      distances.set(key, 0);
+      queue.push(key);
+    }
+  };
+  if (start != null) seed(start);
+  for (const origin of starts ?? []) seed(origin);
+
+  const canPushThrough = (fromKey, crateKey) => {
+    const from = parseTileKey(fromKey);
+    const crate = parseTileKey(crateKey);
+    const beyond = { x: crate.x + (crate.x - from.x), y: crate.y + (crate.y - from.y) };
+    const beyondKey = tileKey(beyond);
+    if (pushTargets && !pushTargets.has(beyondKey)) return false;
+    if (!pushTargets && !graph.has(beyondKey)) return false;
+    if (forbidden.has(beyondKey) || crates.has(beyondKey)) return false;
+    return true;
+  };
+
+  for (let i = 0; i < queue.length; i++) {
+    const current = queue[i];
+    const distance = distances.get(current);
+    for (const next of graph.get(current) ?? []) {
+      if (distances.has(next)) continue;
+      if (forbidden.has(next)) continue;
+      if (crates.has(next)) {
+        // A crate blocks the tile; route around it unless pushing is allowed and
+        // the crate can actually be shoved onto a free channel beyond it.
+        if (!allowPush || !canPushThrough(current, next)) continue;
+      }
+      distances.set(next, distance + 1);
+      queue.push(next);
+    }
+  }
+  return distances;
+};
+
+const reconstructDirections = (cameFrom, startKey, goalKey) => {
+  const keys = [];
+  let current = goalKey;
+  while (current && current !== startKey) {
+    keys.push(current);
+    current = cameFrom.get(current);
+  }
+  keys.push(startKey);
+  keys.reverse();
+
+  const directions = [];
+  for (let i = 0; i < keys.length - 1; i++) {
+    directions.push(directionBetween(parseTileKey(keys[i]), parseTileKey(keys[i + 1])));
+  }
+  return directions;
+};
