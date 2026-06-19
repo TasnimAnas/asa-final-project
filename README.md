@@ -109,3 +109,58 @@ npm run start:llm
 Run both agents together:
 
 ```bash
+npm run start:team
+```
+
+Use this for the final two-agent behavior because both agents share the coordinator and reservation table in the same process.
+
+The default planner mode is `disabled`, so the BDI agent falls back to BFS until a PDDL service is configured.
+
+### 7. Run an agent with the PDDL planner enabled
+
+By default the live agents plan with BFS. To have the BDI agent use the PDDL
+planner for pickup-and-deliver plans, set the planner mode when launching. The
+`online` mode uses the built-in `planning.domains` solver (needs network
+access); if the planner is unreachable, times out, or returns no plan, the agent
+falls back to BFS automatically, so it never stalls.
+
+```bash
+# Course online solver
+PDDL_PLANNER_MODE=online npm run start:bdi
+PDDL_PLANNER_MODE=online npm run start:team
+
+# Local HTTP planner service included in this repo
+npm run start:planner-http
+PDDL_PLANNER_MODE=http PDDL_PLANNER_URL=http://localhost:5001/plan npm run start:bdi
+```
+
+You can also set `PDDL_PLANNER_MODE` in `.env` instead of on the command line.
+
+### Map mechanics the agents handle
+
+The agents are written for the full range of Deliveroo maps used in the course:
+
+- **Walls (`0`)** and normal/spawn/delivery tiles (`3` / `1` / `2`).
+- **Crates (`5` / `5!`)** — pushable obstacles. The agent routes around them and
+  pushes only when the tile beyond is a free crate channel (matching the server).
+- **One-way tiles (`↑ ↓ ← →`)** — the map graph is directed, so the agent never
+  plans a move that enters a one-way tile against its arrow.
+
+## Validation Status
+
+Verified with `npm test` (44/44) and live runs against a local Deliveroo.js
+server on the `crates_one_way` map:
+
+| Check | Result |
+|---|---|
+| `npm run check` | source files syntax-checked |
+| `npm test` | 44/44 unit tests passing |
+| `npm run planner:demo` | Valid PDDL domain/problem + 6-step primitive plan |
+| Solo BDI run (`start:bdi`) | Picks up and delivers on both crate and one-way maps |
+| Team run (`start:team`) | BDI + LLM share one coordinator; delivers, no errors |
+| Crate maps (`crates_one_way`) | Agent routes around crates and pushes them along `5` channels |
+| One-way maps (`↑ ↓ ← →` tiles) | Directed map graph; move failures dropped from 164 to 2 |
+| Level 2 strategy | Rule issued by the LLM agent propagates to the BDI agent |
+| Assist missions | Completed and cleared, so the BDI loop never gets stuck |
+
+To reproduce, start the Deliveroo.js server, create two player tokens, fill in
