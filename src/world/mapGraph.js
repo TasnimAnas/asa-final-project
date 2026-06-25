@@ -48,3 +48,54 @@ export const directionBetween = (a, b) => {
 };
 
 export const neighborCoords = (tile) => {
+  return [
+    { x: tile.x + 1, y: tile.y },
+    { x: tile.x - 1, y: tile.y },
+    { x: tile.x, y: tile.y + 1 },
+    { x: tile.x, y: tile.y - 1 },
+  ];
+};
+
+export const buildMapModel = (width, height, tiles, forbidden = new Set()) => {
+  const tilesByKey = new Map();
+  const deliveryTiles = [];
+  const spawnTiles = [];
+  const walkableTiles = [];
+
+  for (const rawTile of tiles ?? []) {
+    const tile = {
+      ...rawTile,
+      x: Math.round(rawTile.x),
+      y: Math.round(rawTile.y),
+      type: String(rawTile.type ?? (rawTile.delivery ? "2" : "3")),
+    };
+    const key = tileKey(tile);
+    tilesByKey.set(key, tile);
+    if (!isWalkableType(tile.type) || forbidden.has(key)) continue;
+    walkableTiles.push(tile);
+    if (tile.type === "2" || tile.delivery) deliveryTiles.push(tile);
+    if (tile.type === "1" || tile.parcelSpawner) spawnTiles.push(tile);
+  }
+
+  const graph = buildGraph(tilesByKey, forbidden);
+  return { width, height, tilesByKey, deliveryTiles, spawnTiles, walkableTiles, graph };
+};
+
+export const buildGraph = (tilesByKey, forbidden = new Set()) => {
+  const graph = new Map();
+  for (const [key, tile] of tilesByKey) {
+    if (!isWalkableType(tile.type) || forbidden.has(key)) continue;
+    const neighbors = [];
+    for (const coord of neighborCoords(tile)) {
+      const neighborKey = tileKey(coord);
+      const neighbor = tilesByKey.get(neighborKey);
+      if (!neighbor || !isWalkableType(neighbor.type) || forbidden.has(neighborKey)) continue;
+      // Respect one-way tiles: an edge exists only if the server would allow
+      // entering the neighbor from this tile. This makes the graph directed.
+      if (!entryAllowed(tile, neighbor)) continue;
+      neighbors.push(neighborKey);
+    }
+    graph.set(key, neighbors);
+  }
+  return graph;
+};
