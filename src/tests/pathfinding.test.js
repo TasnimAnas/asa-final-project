@@ -53,3 +53,58 @@ test("directional tiles create one-way edges (cannot enter against the arrow)", 
   assert.equal(bfsPath({ graph: model.graph, start: "2,0", goal: "0,0" }), null);
 });
 
+test("BFS routes around a crate when a crate-free path exists", () => {
+  // 3x3 grid; a crate sits at 1,1. Going 0,1 -> 2,1 should detour, not push.
+  const tiles = [];
+  for (let x = 0; x < 3; x++) for (let y = 0; y < 3; y++) tiles.push({ x, y, type: "3" });
+  const model = buildMapModel(3, 3, tiles);
+  const crates = new Set(["1,1"]);
+  const path = bfsPathWithDynamicFallback({ graph: model.graph, start: "0,1", goal: "2,1", crates });
+  assert.ok(path);
+  let position = { x: 0, y: 1 };
+  for (const direction of path) {
+    position = move(position, direction);
+    assert.notEqual(tileKey(position), "1,1"); // never steps on the crate
+  }
+  assert.deepEqual(position, { x: 2, y: 1 });
+});
+
+test("BFS pushes a crate onto a crate-channel tile as a fallback", () => {
+  // Corridor 0,0 -> 1,0(crate on a "5" tile) -> 2,0("5" channel). The crate can
+  // be pushed from 1,0 to 2,0 because 2,0 is a crate channel (type starts "5").
+  const tiles = [
+    { x: 0, y: 0, type: "3" },
+    { x: 1, y: 0, type: "5" },
+    { x: 2, y: 0, type: "5" },
+  ];
+  const model = buildMapModel(3, 1, tiles);
+  const crates = new Set(["1,0"]);
+  const pushTargets = new Set(["2,0"]); // 2,0 is a free crate channel
+  // Without push allowance there is no path.
+  assert.equal(bfsPath({ graph: model.graph, start: "0,0", goal: "1,0", crates }), null);
+  const path = bfsPathWithDynamicFallback({ graph: model.graph, start: "0,0", goal: "1,0", crates, pushTargets });
+  assert.deepEqual(path, ["right"]);
+});
+
+test("BFS will not push a crate onto a non-channel tile", () => {
+  // Same corridor but 2,0 is a normal tile (type 3), not a crate channel, so
+  // the crate cannot be pushed and 1,0 is unreachable.
+  const tiles = [
+    { x: 0, y: 0, type: "3" },
+    { x: 1, y: 0, type: "5" },
+    { x: 2, y: 0, type: "3" },
+  ];
+  const model = buildMapModel(3, 1, tiles);
+  const crates = new Set(["1,0"]);
+  const pushTargets = new Set(); // no crate channels available
+  const path = bfsPathWithDynamicFallback({ graph: model.graph, start: "0,0", goal: "1,0", crates, pushTargets });
+  assert.equal(path, null);
+});
+
+const move = (position, direction) => {
+  if (direction === "right") return { x: position.x + 1, y: position.y };
+  if (direction === "left") return { x: position.x - 1, y: position.y };
+  if (direction === "up") return { x: position.x, y: position.y + 1 };
+  if (direction === "down") return { x: position.x, y: position.y - 1 };
+  throw new Error(direction);
+};
