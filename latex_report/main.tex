@@ -1,0 +1,235 @@
+\documentclass[10pt,a4paper]{article}
+
+\usepackage[a4paper,margin=1in]{geometry}
+\usepackage{array}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage{hyperref}
+\usepackage{longtable}
+\usepackage[table]{xcolor}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue,
+  citecolor=blue,
+  urlcolor=blue
+}
+
+\setlist[itemize]{leftmargin=1.3em}
+\setlist[enumerate]{leftmargin=1.5em}
+\renewcommand{\arraystretch}{1.18}
+\emergencystretch=2em
+\definecolor{archBorder}{HTML}{2F5D7C}
+\definecolor{archBg}{HTML}{EEF6FA}
+\definecolor{agentBg}{HTML}{F6FAEE}
+\definecolor{tableHeader}{HTML}{DCEAF3}
+\definecolor{tableStripe}{HTML}{F7FAFC}
+\definecolor{ruleBlue}{HTML}{6B91AA}
+\definecolor{rowRule}{HTML}{CAD7DF}
+\arrayrulecolor{rowRule}
+\setlength{\arrayrulewidth}{0.35pt}
+
+\title{\textbf{Autonomous Agents for a Deliveroo Game Environment}}
+\author{\centering
+Tasnim Ur Rahaman Anas (265739) \quad Zishan Ahmed (265749)
+}
+
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This report presents a hybrid two-agent system for the Deliveroo.js environment. The system combines a deterministic BDI controller, a bounded-tool LLM mission layer, team-level reservations and strategy sharing, breadth-first search (BFS)-based reactive path planning, and optional PDDL pickup-and-delivery planning. The main contribution is not a single planner, but the revision architecture around it: partial observations are transformed into confidence-based beliefs; desires are generated from delivery value, pickup-chain value, teammate reservations, and exploration need; intentions are kept or replaced through validity checks and hysteresis; and plans are executed one primitive action at a time so that every percept or failure can change the next decision. Agent B interprets natural-language missions with an LLM, but all side effects are mediated by deterministic tools. The approach was evaluated with component tests, PDDL generation checks, local path-planning benchmarks, and a live team run against a local Deliveroo.js server.
+\end{abstract}
+
+\section{Introduction}
+
+The Deliveroo.js challenge is not a static shortest-path problem. Parcels appear and disappear, rewards decay, other agents compete for targets, and the same command can become wrong after a single failed movement. Therefore the central problem is continuous revision: an agent must keep enough memory to act beyond its current field of view, but must also abandon stale beliefs, intentions, and plans quickly.
+
+Our solution is a hybrid system with two cooperating agents. Agent A is a BDI controller used for normal parcel play. Agent B is an LLM mission agent that interprets natural-language requests, but it does not replace the deterministic movement controller. Instead, it issues bounded tool calls and shares strategies or tasks with the BDI layer. The system also contains a PDDL planner for symbolic pickup-and-delivery plans. PDDL is useful as a declarative model of the objective, but the implementation treats it as optional because the live game cannot wait indefinitely for an external solver.
+
+\section{Contributions}
+
+The distinctive parts of the implementation are:
+
+\begin{itemize}
+  \item a confidence-based belief revision model for parcels, other agents, crates, temporary movement blocks, and exploration memory;
+  \item a BDI intention revision mechanism that combines validity checks with hysteresis, avoiding both blind commitment and oscillation;
+  \item pickup-chain scoring that decides not only which parcel to pick but also whether collecting extra visible parcels is worth the additional decay cost;
+  \item BFS path planning over a directed grid graph, including one-way tiles, hard strategy forbids, dynamic occupancy, transient blocks, and crate-pushing fallback;
+  \item an LLM mission layer restricted to safe tools, so language reasoning can affect goals and strategies without arbitrary control over the game;
+  \item team coordination through reservations, shared strategy updates, mission de-duplication, and assist tasks;
+  \item optional PDDL planning with timeout, circuit breaker, output normalization, and BFS fallback.
+\end{itemize}
+
+\section{System Architecture}
+
+Both agents connect to the Deliveroo.js server through separate sockets. This matters because each agent receives its own percept stream and therefore maintains its own belief base. At the same time, the team runs with one shared coordinator and one reservation table. The result is a separation between \emph{private perception} and \emph{shared coordination}: agents do not pretend to see the same world, but they do agree on parcel claims, assigned tasks, and persistent strategy rules.
+
+\begin{center}
+\setlength{\fboxsep}{8pt}
+\fcolorbox{archBorder}{archBg}{\begin{minipage}{0.88\linewidth}
+\centering
+\textbf{\color{archBorder}Server percepts} \(\rightarrow\) separate belief bases\\
+\texttt{you}, \texttt{map}, \texttt{tile}, visible positions, agents, parcels, crates\\[0.5em]
+\(\downarrow\)\\[0.3em]
+\colorbox{agentBg}{\begin{minipage}{0.82\linewidth}
+\centering
+\textbf{Agent A: BDI revision loop}\\
+beliefs \(\rightarrow\) desires \(\rightarrow\) intentions \(\rightarrow\) plans \(\rightarrow\) one action
+\end{minipage}}\\[0.5em]
+\colorbox{agentBg}{\begin{minipage}{0.82\linewidth}
+\centering
+\textbf{Agent B: mission loop}\\
+mission text \(\rightarrow\) LLM tool plan \(\rightarrow\) deterministic tools; otherwise BDI fallback
+\end{minipage}}\\[0.5em]
+\(\uparrow\)\\[0.3em]
+\textbf{\color{archBorder}Shared team layer}: reservations, strategy updates, mission queue, teammate tasks
+\end{minipage}}
+\end{center}
+
+The architecture is intentionally asymmetric. Agent A is optimized for reliable parcel collection; Agent B is optimized for flexible mission interpretation. However, Agent B falls back to the same BDI parcel brain when no mission is active, so the team does not contain two inconsistent parcel-scoring policies.
+
+\section{Belief State and Revision}
+
+The belief state is more than a copy of the latest server message. It is a memory model that turns partial observations into decision-ready information. The main beliefs are shown in Table~\ref{tab:beliefs}.
+
+\begin{longtable}{p{0.24\linewidth}p{0.68\linewidth}}
+\caption{Main belief structures and why they are needed.}\label{tab:beliefs}\\
+\toprule
+\rowcolor{tableHeader}
+\textbf{Belief} & \textbf{Role in decision making}\\
+\midrule
+\endfirsthead
+\toprule
+\rowcolor{tableHeader}
+\textbf{Belief} & \textbf{Role in decision making}\\
+\midrule
+\endhead
+Self state & The latest position, score, identity, and carried parcels. The agent refuses to deliberate until this is known.\\\hline
+Map graph & A directed graph of legal moves. This makes one-way tiles part of the state rather than a post-hoc movement error.\\\hline
+Parcel memory & Stores reward, position, carrier, first/last seen time, confidence, and reservation status.\\\hline
+Agent memory & Stores observed competitors and teammate-like agents with confidence and inferred last movement.\\\hline
+Visible tiles & Records what the agent can currently see, allowing different treatment for ``not visible'' and ``visible but gone''.\\\hline
+Crates & Treated as dynamic obstacles. They are avoided first and pushed only if the push target is legal.\\\hline
+Transient blocks & Created after failed moves and expired after a short time, preventing repeated attempts into the same temporary blockage.\\\hline
+Exploration memory & Tracks recently seen tiles, especially spawn/frontier areas, so exploration is purposeful rather than random.\\\hline
+Strategy state & Stores LLM mission rules: forbidden tiles, preferred/banned delivery tiles, reward caps, and exact stack constraints.\\
+\bottomrule
+\end{longtable}
+
+\subsection{Revision Cases}
+
+Different events revise beliefs differently.
+
+\begin{itemize}
+  \item \textbf{Self update.} A \texttt{you} event is authoritative: the self position is overwritten and the tile is marked visited.
+  \item \textbf{Full map update.} A \texttt{map} event rebuilds the walkable graph and clears distance caches. This is required because pathfinding, scoring, and PDDL all depend on the same graph.
+  \item \textbf{Tile update.} A changed tile is normalized, inserted into the map, and the graph is rebuilt. This lets the agent respond to changing traversability.
+  \item \textbf{Visible positions.} Every visible coordinate is marked recently observed. This prevents exploration from walking to tiles that are already in sight.
+  \item \textbf{Parcel seen.} A visible parcel overwrites older memory and resets confidence to 1.
+  \item \textbf{Parcel missing.} A missing parcel is not immediately deleted. If its tile is visible and empty, confidence decays quickly; if it is merely outside view, confidence decays slowly.
+  \item \textbf{Pickup/putdown.} Action results revise carried-parcel beliefs immediately, before waiting for the next sensing event.
+  \item \textbf{Move failure.} A failed move inserts a short-lived block in the tile in that direction, forcing the next plan to route around it.
+\end{itemize}
+
+This confidence-based revision is a compromise between two bad alternatives. Deleting every unseen parcel would make the agent forget useful targets outside its field of view. Never deleting unseen parcels would make it chase parcels already taken by others. The implementation uses visible-empty evidence as a stronger negative observation than absence from the current sensing range.
+
+\begin{center}
+\small
+\begin{tabular}{p{0.27\linewidth}p{0.36\linewidth}p{0.27\linewidth}}
+\toprule
+\rowcolor{tableHeader}
+\textbf{Situation} & \textbf{Belief revision decision} & \textbf{Reason}\\
+\midrule
+Agent receives \texttt{you} & Replace self position and mark the tile visited. & Self state is authoritative and required before deliberation.\\\hline
+Full map arrives & Rebuild directed graph and clear distance cache. & Pathfinding, scoring, and PDDL must share one consistent walkability model.\\\hline
+Parcel is visible & Store/overwrite parcel with confidence 1. & Direct perception is the strongest evidence.\\\hline
+Parcel is not visible & Decay confidence slowly, unless its tile is visible and empty. & Absence outside view is weak evidence; visible absence is strong evidence.\\\hline
+Pickup succeeds & Mark picked parcels as carried at current position. & The action result is more immediate than waiting for the next sensing tick.\\\hline
+Putdown succeeds & Remove delivered parcels or leave dropped parcels at current position. & Delivery tiles remove parcels from the world; non-delivery drops remain observable objects.\\\hline
+Move fails & Add a short-lived transient block in that direction. & The next plan should avoid repeating the same failed edge.\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{BDI Decision Process}
+
+The BDI controller executes a complete decision cycle every tick:
+
+\[
+\text{revise beliefs} \rightarrow \text{generate desires} \rightarrow \text{revise intention} \rightarrow \text{build plan} \rightarrow \text{execute one action}.
+\]
+
+\subsection{Desire Generation}
+
+Desires are generated from current beliefs, not from fixed scripts. Four categories are considered:
+
+\begin{itemize}
+  \item \textbf{Deliver carried parcels}: considered when the agent has any carried parcel.
+  \item \textbf{Pick a parcel}: one option is generated for every available parcel after filtering carried, low-confidence, teammate-reserved, and strategy-forbidden parcels.
+  \item \textbf{Assist a mission}: considered when the coordinator has assigned a concrete teammate task.
+  \item \textbf{Explore}: used only when no positive-utility parcel or delivery option exists.
+\end{itemize}
+
+The delivery utility is the expected delivered value of the current load after travel decay. The pickup utility is the value of starting a pickup chain at that parcel, minus competition risk. This means a visible parcel can be rejected even if it is close, for example when another agent is closer or when the delivery route would make the final reward non-positive.
+
+\begin{center}
+\small
+\begin{tabular}{p{0.25\linewidth}p{0.38\linewidth}p{0.27\linewidth}}
+\toprule
+\rowcolor{tableHeader}
+\textbf{Situation} & \textbf{Desire/option produced} & \textbf{Decision signal}\\
+\midrule
+Carrying one or more parcels & \texttt{deliver\_carried}. & Net delivery value after distance and per-parcel decay.\\\hline
+Visible available parcel & \texttt{pickup\_parcel}. & Pickup-chain value minus competition risk.\\\hline
+Coordinator assigned a task & \texttt{assist\_mission}. & Task utility, usually high enough to override normal play.\\\hline
+No positive delivery/pickup option & \texttt{explore}. & Best stale reachable spawn/frontier target.\\\hline
+Parcel reserved by teammate & No pickup option for that parcel. & Avoid duplicated work.\\\hline
+Strategy forbids parcel/tile & Parcel or route is removed/penalized. & Mission rules must persist beyond one tick.\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Pickup-Chain Reasoning}
+
+The parcel policy is one of the most important techniques in the project. Instead of selecting only the nearest parcel or the highest reward parcel, each visible parcel is evaluated as the first element of a possible chain. The chain procedure:
+
+\begin{enumerate}
+  \item chooses a candidate first parcel;
+  \item considers a small set of nearby remaining parcels;
+  \item greedily extends the chain by nearest reachable next parcel;
+  \item evaluates every prefix of that chain;
+  \item chooses the prefix with maximum delivered value.
+\end{enumerate}
+
+The delivered value is:
+
+\[
+V =
+(R_c + \sum_{i=1}^{k} R_i)M_d
+- (C_c + k)D,
+\]
+
+where \(R_c\) is already-carried reward, \(R_i\) are picked parcel rewards, \(M_d\) is a delivery multiplier, \(C_c\) is the number of already-carried parcels, \(k\) is the number of newly picked parcels, and \(D\) is total route length to the drop tile. The second term is multiplied by the number of delivered parcels because every parcel loses value during every step.
+
+This is what lets the agent decide \emph{how many} parcels to collect. If a second parcel is clustered nearby, the best prefix can include it. If it adds too much detour, the one-parcel prefix remains best.
+
+\subsection{Intention Revision}
+
+The intention revision policy keeps a selected intention only while it is both valid and not clearly dominated. Validity is type-specific:
+
+\begin{itemize}
+  \item delivery is valid only while the carried load has positive net delivery value;
+  \item pickup is valid only while the parcel still exists, is not carried, and confidence remains above threshold;
+  \item exploration is valid only while the target tile is still walkable;
+  \item mission assist is valid only while the assigned task still exists.
+\end{itemize}
+
+If the current intention becomes invalid, the best current option replaces it immediately. If it remains valid, a new option must exceed its utility by a hysteresis margin. Hysteresis prevents oscillation: reward decay and moving opponents can change utilities slightly every tick, but a still-reasonable target should not be abandoned for a marginal improvement.
+
+\begin{center}
+\small
+\begin{tabular}{p{0.28\linewidth}p{0.33\linewidth}p{0.29\linewidth}}
