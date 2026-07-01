@@ -233,3 +233,239 @@ If the current intention becomes invalid, the best current option replaces it im
 \begin{center}
 \small
 \begin{tabular}{p{0.28\linewidth}p{0.33\linewidth}p{0.29\linewidth}}
+\toprule
+\rowcolor{tableHeader}
+\textbf{Situation} & \textbf{Intention decision} & \textbf{Why}\\
+\midrule
+No current intention & Select the best available option. & There is no commitment to preserve.\\\hline
+Current parcel disappeared or confidence dropped & Switch to the best current option. & The pickup intention is no longer valid.\\\hline
+Delivery net value becomes non-positive & Abandon delivery and choose another option. & Walking to a delivery tile for zero value wastes time.\\\hline
+New option is only slightly better & Keep current intention. & Hysteresis prevents oscillation.\\\hline
+New option is much better & Switch intention and rebuild plan. & The expected gain justifies breaking commitment.\\\hline
+Exploration target becomes unwalkable & Re-select from current options. & The old plan can no longer be executed legally.\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Plan Revision}
+
+Plans are not executed blindly. The agent executes at most one primitive action per tick. After each action, the next percepts may update parcels, agents, crates, visible tiles, or temporary blocks. If a move fails, the plan is cleared and a block is inserted. If a pickup or putdown succeeds, carried beliefs are revised immediately. If the plan completes, the intention and reservation are released. This makes plan revision a first-class part of the controller rather than an exception handler.
+
+\begin{center}
+\small
+\begin{tabular}{p{0.28\linewidth}p{0.34\linewidth}p{0.28\linewidth}}
+\toprule
+\rowcolor{tableHeader}
+\textbf{Execution outcome} & \textbf{Plan/intention update} & \textbf{Effect}\\
+\midrule
+Move succeeds & Remove that move from the plan. & Continue, but reconsider after the next tick.\\\hline
+Move fails after retries & Clear plan and intention; mark blocked tile. & Force replanning around the failure.\\\hline
+Pickup succeeds & Update carried beliefs and continue/finish. & Future scoring includes carried load.\\\hline
+Putdown succeeds & Release reservation and clear intention. & The delivery commitment is complete.\\\hline
+Plan becomes empty & Clear finished intention. & Agent returns to normal deliberation.\\\hline
+Assist mission completes & Notify coordinator and remove assigned task. & Prevent repeated execution of the same mission task.\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{Breadth-First Search Pathfinding Technique}
+
+Movement is planned with breadth-first search (BFS), not best-first search. The Deliveroo action model has uniform step cost: each move changes the position by one tile. BFS therefore expands the map by distance layers and returns shortest paths without requiring a heuristic. A best-first or A* planner would need a priority function; this implementation uses a queue-based breadth-first traversal because path cost is simply the number of primitive moves. The implementation adds game-specific constraints around the BFS:
+
+\begin{itemize}
+  \item \textbf{Directed graph}: one-way tiles become directed edges, so illegal entries are not planned.
+  \item \textbf{Hard forbids}: strategy-forbidden tiles are removed from planning.
+  \item \textbf{Dynamic occupancy}: remembered agents are avoided when confidence is high.
+  \item \textbf{Transient blocks}: failed move targets are avoided for a short time.
+  \item \textbf{Crate logic}: crate tiles are obstacles by default; pushing is allowed only if the beyond tile is a legal crate channel and is free.
+\end{itemize}
+
+The fallback order is important. The planner first tries the safest path, avoiding occupied tiles and crates. If no route exists, it relaxes dynamic occupancy. Only after that does it allow crate pushing. This ordering encodes a policy: avoid disturbance when possible, but keep the agent from being stuck when a push is the only legal route.
+
+For exploration, the project uses a single-source or multi-source BFS distance map instead of running a separate shortest-path query for every candidate tile. That optimization matters because exploration scores many tiles at once.
+
+\begin{center}
+\small
+\begin{tabular}{p{0.25\linewidth}p{0.40\linewidth}p{0.25\linewidth}}
+\toprule
+\rowcolor{tableHeader}
+\textbf{Path situation} & \textbf{BFS decision} & \textbf{Reason}\\
+\midrule
+Normal movement & Search shortest directed path. & Every move has equal cost.\\\hline
+One-way tile & Include only legal directed edges. & Illegal entries should never be planned.\\\hline
+Other agent blocks a tile & Avoid it first; relax if no route exists. & Occupancy is dynamic and may disappear.\\\hline
+Strategy-forbidden tile & Never enter it. & Mission constraints are hard rules.\\\hline
+Crate blocks route & Route around it first; push only as fallback. & Pushing is legal only onto valid crate-channel targets.\\\hline
+Recently failed move & Treat target as temporarily blocked. & Avoid immediate repeated failure.\\\hline
+Exploration scoring & Run one BFS distance map for many tiles. & Avoid running one full path search per candidate.\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{PDDL Use}
+
+PDDL is used as an optional symbolic model for pickup-and-delivery tasks. The domain contains three actions: move, pickup, and putdown. The problem contains the current agent position, target parcel facts, walkable tiles, delivery tiles, free tiles, and directed adjacency facts. The goal is \texttt{delivered(parcel)}.
+
+The choice to keep PDDL small is deliberate. Reward decay, parcel-chain scoring, teammate reservations, and LLM strategy constraints are handled before the PDDL call. PDDL receives a concrete selected parcel and solves the low-level symbolic plan for delivering it. This avoids mixing fast-changing utility reasoning into an external solver call.
+
+The planner wrapper supports disabled, HTTP, and online modes. It normalizes different solver response formats and uses a timeout plus circuit breaker. If the planner is not configured or fails, the plan library uses BFS. Thus PDDL improves symbolic expressiveness without becoming a single point of failure in the live control loop.
+
+\begin{center}
+\small
+\begin{tabular}{p{0.27\linewidth}p{0.34\linewidth}p{0.29\linewidth}}
+\toprule
+\rowcolor{tableHeader}
+\textbf{Situation} & \textbf{Planning decision} & \textbf{Reason}\\
+\midrule
+Planner disabled & Use BFS plan directly. & Development and live play should work without external services.\\\hline
+Planner returns valid plan & Translate PDDL actions to primitive moves/pickup/putdown. & Symbolic plan can replace the fallback route.\\\hline
+Planner times out or errors & Record failure and use BFS. & Agent must keep acting while rewards decay.\\\hline
+Repeated planner outages & Open circuit breaker temporarily. & Avoid paying timeout cost every tick.\\\hline
+Forbidden tiles exist & Remove them from PDDL walkable objects. & The solver must respect mission constraints.\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{LLM Mission Management}
+
+Agent B adds mission handling without giving the language model unrestricted control. When a plain-text message arrives, the coordinator queues it as mission text. The LLM agent loads one mission, sends the raw text plus a compact world summary and tool schema to the model, and stores the returned tool-call plan. Only one tool is executed per tick.
+
+The compact state includes position, map bounds and corners, nearby parcels, known agents, nearest delivery tiles, active strategy rules, forbidden tiles, and reservations. This makes the prompt stateful enough for missions such as ``go to the top-left corner'' or ``avoid tile (x,y)'', but avoids flooding the model with all raw tiles and stale beliefs.
+
+\begin{center}
+\small
+\begin{tabular}{p{0.25\linewidth}p{0.62\linewidth}}
+\toprule
+\rowcolor{tableHeader}
+\textbf{Mission technique} & \textbf{Implementation effect}\\
+\midrule
+Tool restriction & The LLM can only request known tools such as move, goto, pickup, putdown, calculate, answer, set strategy, avoid tile, coordinate with BDI, reserve parcel, wait, and use PDDL plan.\\\hline
+One-tool-per-tick execution & Mission plans remain reactive; a failed tool clears the plan and forces replanning.\\\hline
+Safe arithmetic & Calculations use a parser, not \texttt{eval}.\\\hline
+Strategy tools & L2-like missions can persistently change scoring or pathing, for example forbidden tiles or delivery preferences.\\\hline
+BDI fallback & When no mission exists, Agent B performs normal parcel behavior through the same BDI loop as Agent A.\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+This design makes the LLM a high-level interpreter. The final action safety and state mutation remain deterministic.
+
+\begin{center}
+\small
+\begin{tabular}{p{0.27\linewidth}p{0.34\linewidth}p{0.29\linewidth}}
+\toprule
+\rowcolor{tableHeader}
+\textbf{Mission situation} & \textbf{Decision} & \textbf{Safety/control effect}\\
+\midrule
+No active mission & Run the normal BDI parcel tick. & Agent B remains productive.\\\hline
+New plain-text mission & Store it as active mission memory. & Mission handling is explicit and sequential.\\\hline
+No current tool plan & Ask the LLM for tool calls using compact state. & Language is used for interpretation.\\\hline
+Tool succeeds & Record output and continue to next tool. & Mission progress is tracked.\\\hline
+Tool fails & Clear plan and replan next tick. & New beliefs/failure evidence affect the next attempt.\\\hline
+Repeated failures & Mark mission failed and return to normal play. & Prevent infinite mission loops.\\\hline
+Strategy tool called & Apply strategy locally and through coordinator. & L2-style rules affect both agents.\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{Team Communication and Coordination}
+
+Team coordination is implemented with a shared coordinator and structured messages. The main mechanism is reservation: when an agent commits to a pickup, it reserves the parcel. The other agent's available-parcel filter removes parcels reserved by someone else. Reservations are refreshed during long walks and released after completion or failure. This solves a common multi-agent failure mode where both agents chase the same high-value parcel.
+
+Strategy updates are broadcast to all registered belief bases. If Agent B interprets a mission such as avoiding a tile or preferring a delivery zone, the coordinator applies the update to both agents. This is stronger than only changing Agent B's behavior: the whole team respects the mission rule.
+
+Natural-language mission broadcasts are de-duplicated by sender and text within a short window. This is needed because in team mode the same external message may arrive on both sockets. Without de-duplication, one mission could be handled twice.
+
+Concrete assist tasks can also be assigned to Agent A. For example, Agent B can ask Agent A to go to a coordinate, wait, pick a specific parcel, or deliver carried parcels. When the task is completed, it is removed so the BDI agent does not loop forever on a finished assist intention.
+
+\begin{center}
+\small
+\begin{tabular}{p{0.27\linewidth}p{0.34\linewidth}p{0.29\linewidth}}
+\toprule
+\rowcolor{tableHeader}
+\textbf{Team situation} & \textbf{Coordination decision} & \textbf{Result}\\
+\midrule
+Agent commits to parcel & Reserve parcel under that agent name. & Teammate filters it out.\\\hline
+Long walk to parcel & Refresh reservation each tick. & Claim does not expire mid-route.\\\hline
+Plan fails or completes & Release reservation. & Parcel can be reconsidered if still present.\\\hline
+Mission text reaches both sockets & De-duplicate by sender and text. & One external mission is handled once.\\\hline
+Strategy update arrives & Broadcast to all belief bases. & Both agents obey the same persistent rule.\\\hline
+Assist task completed & Coordinator clears task. & BDI returns to normal parcel behavior.\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{Results}
+
+\subsection{Component Validation}
+
+The project was validated with the built-in test suite and planner demo. The results are summarized in Table~\ref{tab:validation}.
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{p{0.30\linewidth}p{0.20\linewidth}p{0.40\linewidth}}
+\toprule
+\rowcolor{tableHeader}
+\textbf{Check} & \textbf{Result} & \textbf{Validated behavior}\\
+\midrule
+\texttt{npm run check} & Passed & JavaScript syntax of all source and script files.\\\hline
+\texttt{npm test} & 45/45 passed & Belief revision, BDI revision, pickup-chain scoring, coordination, mission tools, BFS, crates, one-way tiles, and PDDL translation.\\\hline
+\texttt{npm run planner:demo} & Passed & Generated a PDDL domain/problem and translated a six-action plan: move, move, pickup, move, move, putdown.\\
+\bottomrule
+\end{tabular}
+\caption{Offline validation results.}
+\label{tab:validation}
+\end{table}
+
+\subsection{Pathfinding and PDDL Microbenchmarks}
+
+To measure the cost of the core planning operations independently from server latency, a local benchmark was run on a synthetic 24x24 open grid with 1000 repetitions. This size matches the map dimensions observed in the live run.
+
+\begin{center}
+\begin{tabular}{p{0.48\linewidth}r}
+\toprule
+\rowcolor{tableHeader}
+\textbf{Operation} & \textbf{Average time}\\
+\midrule
+BFS path from (0,0) to (23,23), path length 46 & 0.0630 ms\\\hline
+Single-source BFS distance map, 576 reachable tiles & 0.0405 ms\\\hline
+PDDL problem generation, 92,405 characters & 0.4213 ms\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The benchmark supports two design decisions. First, BFS is fast enough for repeated reactive planning. Second, PDDL problem construction is also cheap; the risky part is external solving, which is why the planner call is optional and guarded.
+
+\subsection{Live Team Run}
+
+A short live execution of \texttt{npm run start:team} connected both agents to a local Deliveroo.js server. The server reported a 24x24 map with 336 walkable tiles and 12 delivery tiles. Both agents authenticated, received map beliefs, selected intentions, and executed plans.
+
+The logs showed:
+
+\begin{itemize}
+  \item Agent B selected a PDDL-backed pickup plan of 22 steps;
+  \item Agent A selected a PDDL-backed pickup plan of 17 steps;
+  \item both agents later selected delivery intentions with positive utility;
+  \item failed moves were retried, converted into plan-step failures, and followed by replanning;
+  \item Agent A continued selecting new PDDL-backed pickup plans after replanning.
+\end{itemize}
+
+This was not a full tournament benchmark, but it confirms the live data path: server connection, map ingestion, belief updates, desire/intention selection, optional PDDL use, move failure handling, and replanning all occurred in an actual game session.
+
+\section{Discussion}
+
+The strongest aspect of the implementation is its revision discipline. The system does not assume that the first plan remains correct. Beliefs decay, intentions can become invalid, reservations expire, blocked tiles expire, and each action gives the system a chance to reconsider. This makes the agent robust to partial observability and dynamic competitors.
+
+The main trade-off is that high-level scoring is heuristic. Pickup-chain scoring is more realistic than nearest-parcel selection, but it is still a bounded greedy approximation rather than an exhaustive combinatorial search. This is intentional: full search over all parcel subsets would be expensive and unstable in a world where parcels may disappear before the plan finishes. The project chooses fast approximate scoring plus frequent revision.
+
+PDDL is useful for demonstrating symbolic planning, but the system correctly avoids depending on it for every decision. In a live game, a planner timeout is worse than a suboptimal BFS route because the agent loses time while rewards decay. The fallback design preserves liveness.
+
+\section{Limitations and Future Work}
+
+The current experiments do not include long multi-map score benchmarks. A future harness should reset the server, run fixed-duration trials across maps, and record score, parcels delivered, failed moves, PDDL calls, and replans. The LLM mission path should also be evaluated with a fixed mission suite and real response latencies. On the algorithmic side, future work could improve task allocation, add explicit waiting/negotiation for narrow corridors, and compare the current greedy pickup-chain heuristic against deeper search under a time budget.
+
+\section{Conclusion}
+
+This project implements a reportable hybrid agent architecture for Deliveroo.js: BDI for reliable parcel behavior, confidence-based belief revision for partial observability, hysteresis-based intention revision for stable commitments, BFS for reactive movement, optional PDDL for symbolic pickup-delivery planning, bounded LLM tools for mission handling, and shared coordination for team behavior. The resulting system is explainable because each decision can be traced from percepts, to beliefs, to desires, to intentions, to plans, and finally to primitive actions. The validation results show that the main mechanisms work offline and that the two-agent system can run against a live local server.
+
+\end{document}
