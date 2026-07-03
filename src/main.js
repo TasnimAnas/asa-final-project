@@ -76,3 +76,81 @@ export const createBdiRuntime = (shared = createSharedRuntime()) => {
 /**
  * Build Agent B's full runtime without starting its loop.
  *
+ * Inputs: optional shared runtime from `createSharedRuntime`.
+ * Output: socket, belief base, action/communication adapters, LLM client, and
+ * `LlmAgent`.
+ * Purpose: connect to Deliveroo, attach percept and chat handlers, register
+ * shared strategy updates, and prepare the mission-capable controller.
+ */
+export const createLlmRuntime = (shared = createSharedRuntime()) => {
+  const logger = shared.logger.child("LLM");
+  const socket = connectDeliveroo({
+    host: config.deliveroo.host,
+    token: config.deliveroo.llmToken,
+    name: config.deliveroo.llmName,
+  });
+  const beliefs = new BeliefBase({ agentName: "LLM", reservationTable: shared.reservations, maxPickupChain: config.runtime.maxPickupChain });
+  shared.coordinator.registerStrategyListener(beliefs);
+  const actions = new ActionAdapter(socket, logger, { maxRetries: config.runtime.maxMoveRetries });
+  const communication = new CommunicationAdapter({
+    socket,
+    actions,
+    coordinator: shared.coordinator,
+    agentName: "LLM",
+    logger,
+  });
+  const llm = new LlmClient(config.llm);
+  attachEventHandlers(socket, beliefs, logger);
+  communication.attach();
+
+  const agent = new LlmAgent({
+    socket,
+    actions,
+    beliefs,
+    llm,
+    planner: shared.planner,
+    coordinator: shared.coordinator,
+    communication,
+    logger,
+    loopMs: config.runtime.loopMs,
+  });
+
+  return { ...shared, socket, beliefs, actions, communication, llm, agent };
+};
+
+/**
+ * Build both agents in one process with one coordinator and reservation table.
+ *
+ * Inputs: none.
+ * Output: `{ shared, bdi, llm }` runtime object.
+ * Purpose: final project mode where both agents coordinate locally while also
+ * being connected to the Deliveroo server as separate players.
+ */
+export const createTeamRuntime = () => {
+  const shared = createSharedRuntime();
+  return {
+    shared,
+    bdi: createBdiRuntime(shared),
+    llm: createLlmRuntime(shared),
+  };
+};
+
+/**
+ * Register SIGINT/SIGTERM shutdown hooks.
+ *
+ * Inputs: one or more runtime objects containing `agent` and `socket`.
+ * Output: none.
+ * Purpose: stop control loops and disconnect sockets cleanly when the process
+ * is interrupted.
+ */
+export const stopOnSignals = (...agents) => {
+  const stop = () => {
+    for (const runtime of agents) {
+      runtime.agent?.stop?.();
+      runtime.socket?.disconnect?.();
+    }
+    process.exit(0);
+  };
+  process.once("SIGINT", stop);
+  process.once("SIGTERM", stop);
+};
