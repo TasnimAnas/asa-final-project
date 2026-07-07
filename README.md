@@ -164,3 +164,59 @@ server on the `crates_one_way` map:
 | Assist missions | Completed and cleared, so the BDI loop never gets stuck |
 
 To reproduce, start the Deliveroo.js server, create two player tokens, fill in
+`.env`, then run `npm test` and `npm run start:team`.
+
+## PDDL Planner Modes
+
+The project includes PDDL integration even when no external planner is running.
+
+Planner config is controlled by `.env`:
+
+```env
+PDDL_PLANNER_MODE=disabled
+PDDL_PLANNER_URL=http://localhost:5001/plan
+```
+
+Supported modes:
+
+| Mode | Meaning |
+|---|---|
+| `disabled` | Do not call an external planner. Generate PDDL-capable plans through BFS fallback. |
+| `online` | Use the built-in `planning.domains` online solver. Requires network access. |
+| `http` | POST `{ domain, problem }` to `PDDL_PLANNER_URL`. A local `/plan` service is included via `npm run start:planner-http`. |
+| `local` | Placeholder mode; local binary integration is not configured. |
+
+To test generated PDDL without a planner, `planner:demo` prints a synthetic
+domain/problem and the translated primitive actions (it always uses a built-in
+sample plan, so `PDDL_PLANNER_MODE` has no effect on it):
+
+```bash
+npm run planner:demo
+```
+
+To exercise a real planner, run a live agent with the mode set:
+
+```bash
+PDDL_PLANNER_MODE=online npm run start:bdi
+```
+
+Or run the local HTTP planner service and point an agent at it:
+
+```bash
+npm run start:planner-http
+PDDL_PLANNER_MODE=http PDDL_PLANNER_URL=http://localhost:5001/plan npm run start:bdi
+```
+
+During normal agent runs, if the PDDL planner is unavailable or returns no plan, the agents continue with BFS fallback.
+
+## Command Summary
+
+| Command | Purpose |
+|---|---|
+| `npm run check` | Syntax-check all JavaScript files. |
+| `npm test` | Run unit tests. |
+| `npm run planner:demo` | Show generated PDDL and primitive action translation. |
+| `npm run start:planner-http` | Start the local HTTP `/plan` wrapper around the built-in online solver. |
+| `npm run start:bdi` | Run Agent A only. |
+| `npm run start:llm` | Run Agent B only. |
+| `npm run start:team` | Run both agents together. |
