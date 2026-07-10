@@ -7,14 +7,6 @@ Deliveroo.js autonomous agent system with:
 - Shared beliefs, pathfinding, strategy constraints, and coordination.
 - PDDL problem generation with planner fallback to BFS.
 
-## Documentation
-
-| File | Purpose |
-|---|---|
-| `PROJECT_EXPLANATION.md` | Explains the game, objective, scoring, parcels, timing, and BDI/LLM/PDDL approach. |
-| `CONTROL_FLOW.md` | Full runtime control flow for BDI, LLM, PDDL, event handling, planning, execution, and failure handling. |
-| `oral.md` | Oral exam notes with design decisions, techniques, and implementation tradeoffs. |
-
 ## Setup
 
 ### 1. Start Deliveroo.js
